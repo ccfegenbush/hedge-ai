@@ -48,9 +48,30 @@ from src.api.polymarket_schemas import (
     WhaleActivityResponse,
     WhaleWalletsResponse,
 )
+from src.api.futures_schemas import (
+    EquityPoint,
+    FuturesBacktestRequest,
+    FuturesBacktestResponse,
+    FuturesMetricsResponse,
+    FuturesStrategiesResponse,
+    FuturesStrategyInfo,
+    FuturesTradeResponse,
+    MonteCarloRequest,
+    MonteCarloResponse,
+    WalkForwardRequest,
+    WalkForwardResponse,
+    WalkForwardWindowResponse,
+)
 from src.backtest.engine import BacktestEngine
 from src.backtest.metrics import calculate_all_metrics
 from src.data.yahoo import YahooFinanceProvider
+from src.futures.config import MGC_CONTRACT
+from src.futures.engine import FuturesBacktestEngine
+from src.futures.metrics import calculate_futures_metrics, monte_carlo
+from src.futures.strategies.mgc_breakout import MGCBreakoutStrategy
+from src.futures.strategies.mgc_ma_crossover import MGCMACrossoverStrategy
+from src.futures.strategies.mgc_rsi_reversion import MGCRSIReversionStrategy
+from src.futures.walk_forward import walk_forward
 from src.strategies.momentum import MomentumStrategy
 from src.strategies.rule_based import RuleBasedStrategy
 from src.strategies.validator import validate_strategy_definition
@@ -1087,6 +1108,196 @@ async def scan_arbitrage_opportunities(request: ArbitrageScanRequest):
 
     finally:
         await provider.close()
+
+
+# =============================================================================
+# Futures Strategy Registry
+# =============================================================================
+
+FUTURES_STRATEGIES = {
+    "mgc_breakout": MGCBreakoutStrategy,
+    "mgc_ma_crossover": MGCMACrossoverStrategy,
+    "mgc_rsi_reversion": MGCRSIReversionStrategy,
+}
+
+
+# =============================================================================
+# Futures Endpoints
+# =============================================================================
+
+
+@app.get("/api/futures/strategies", response_model=FuturesStrategiesResponse)
+async def list_futures_strategies():
+    """List all available futures trading strategies."""
+    strategies = []
+    for name, cls in FUTURES_STRATEGIES.items():
+        strategy = cls()
+        info = strategy.info
+        strategies.append(
+            FuturesStrategyInfo(
+                name=info.name,
+                description=info.description,
+                parameters=info.parameters,
+            )
+        )
+    return FuturesStrategiesResponse(strategies=strategies)
+
+
+@app.post("/api/futures/backtest", response_model=FuturesBacktestResponse)
+async def run_futures_backtest(request: FuturesBacktestRequest):
+    """Run a futures strategy backtest."""
+    if request.strategy not in FUTURES_STRATEGIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown strategy: {request.strategy}. Available: {list(FUTURES_STRATEGIES.keys())}",
+        )
+
+    # Load data via yfinance (MGC=F for futures)
+    provider = YahooFinanceProvider()
+    start = datetime.strptime(request.start_date, "%Y-%m-%d")
+    end = datetime.strptime(request.end_date, "%Y-%m-%d") if request.end_date else datetime.now()
+
+    yf_ticker = f"{request.ticker}=F"
+    try:
+        series = provider.get_historical_data(yf_ticker, start, end)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    strategy_cls = FUTURES_STRATEGIES[request.strategy]
+    strategy = strategy_cls(**request.params)
+
+    engine = FuturesBacktestEngine(
+        contract=MGC_CONTRACT,
+        initial_capital=request.initial_capital,
+    )
+    result = engine.run(strategy, series.data)
+    metrics = calculate_futures_metrics(result)
+
+    # Handle inf profit factor
+    pf = metrics["profit_factor"]
+    pf_display = "inf" if pf == float("inf") else pf
+
+    return FuturesBacktestResponse(
+        initial_capital=result.initial_capital,
+        final_value=result.final_value,
+        metrics=FuturesMetricsResponse(
+            profit_factor=pf_display,
+            **{k: v for k, v in metrics.items() if k != "profit_factor"},
+        ),
+        trades=[
+            FuturesTradeResponse(
+                direction=t.direction,
+                entry_price=t.entry_price,
+                exit_price=t.exit_price,
+                contracts=t.contracts,
+                entry_time=str(t.entry_time),
+                exit_time=str(t.exit_time),
+                pnl=t.pnl,
+                exit_reason=t.exit_reason,
+                commission=t.commission,
+                slippage=t.slippage,
+            )
+            for t in result.trades
+        ],
+        equity_curve=[
+            EquityPoint(date=str(ts), value=val)
+            for ts, val in result.equity_curve.items()
+        ],
+    )
+
+
+@app.post("/api/futures/walk-forward", response_model=WalkForwardResponse)
+async def run_walk_forward(request: WalkForwardRequest):
+    """Run walk-forward optimization on a futures strategy."""
+    if request.strategy not in FUTURES_STRATEGIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown strategy: {request.strategy}",
+        )
+
+    provider = YahooFinanceProvider()
+    start = datetime.strptime(request.start_date, "%Y-%m-%d")
+    end = datetime.strptime(request.end_date, "%Y-%m-%d") if request.end_date else datetime.now()
+
+    yf_ticker = f"{request.ticker}=F"
+    try:
+        series = provider.get_historical_data(yf_ticker, start, end)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    strategy_cls = FUTURES_STRATEGIES[request.strategy]
+    param_grid = request.param_grid or {}
+
+    wf_result = walk_forward(
+        strategy_class=strategy_cls,
+        data=series.data,
+        contract=MGC_CONTRACT,
+        param_grid=param_grid,
+        train_days=request.train_days,
+        test_days=request.test_days,
+        initial_capital=request.initial_capital,
+    )
+
+    return WalkForwardResponse(
+        windows=[
+            WalkForwardWindowResponse(
+                train_start=str(w.train_start),
+                train_end=str(w.train_end),
+                test_start=str(w.test_start),
+                test_end=str(w.test_end),
+                best_params=w.best_params,
+                train_sharpe=w.train_sharpe,
+                test_metrics=w.test_metrics,
+            )
+            for w in wf_result.windows
+        ],
+        oos_metrics=wf_result.oos_metrics,
+        oos_equity_curve=[
+            EquityPoint(date=str(ts), value=val)
+            for ts, val in wf_result.oos_equity_curve.items()
+        ],
+    )
+
+
+@app.post("/api/futures/monte-carlo", response_model=MonteCarloResponse)
+async def run_monte_carlo(request: MonteCarloRequest):
+    """Run Monte Carlo simulation on a futures strategy."""
+    if request.strategy not in FUTURES_STRATEGIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown strategy: {request.strategy}",
+        )
+
+    provider = YahooFinanceProvider()
+    start = datetime.strptime(request.start_date, "%Y-%m-%d")
+    end = datetime.strptime(request.end_date, "%Y-%m-%d") if request.end_date else datetime.now()
+
+    yf_ticker = f"{request.ticker}=F"
+    try:
+        series = provider.get_historical_data(yf_ticker, start, end)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    strategy_cls = FUTURES_STRATEGIES[request.strategy]
+    strategy = strategy_cls(**request.params)
+
+    engine = FuturesBacktestEngine(
+        contract=MGC_CONTRACT,
+        initial_capital=request.initial_capital,
+    )
+    result = engine.run(strategy, series.data)
+    metrics = calculate_futures_metrics(result)
+
+    mc_result = monte_carlo(
+        trades=result.trades,
+        initial_capital=request.initial_capital,
+        n_simulations=request.n_simulations,
+    )
+
+    return MonteCarloResponse(
+        backtest_metrics=metrics,
+        monte_carlo=mc_result,
+    )
 
 
 if __name__ == "__main__":
