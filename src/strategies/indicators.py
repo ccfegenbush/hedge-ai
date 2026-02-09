@@ -155,6 +155,74 @@ def atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> 
     return true_range.rolling(window=period).mean()
 
 
+def donchian_channel(
+    high: pd.Series, low: pd.Series, period: int = 20
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """
+    Calculate Donchian Channel.
+
+    Args:
+        high: High price series
+        low: Low price series
+        period: Lookback period (default: 20)
+
+    Returns:
+        Tuple of (upper, lower, mid) channel bands
+    """
+    upper = high.rolling(window=period).max()
+    lower = low.rolling(window=period).min()
+    mid = (upper + lower) / 2
+    return upper, lower, mid
+
+
+def adx(
+    high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """
+    Calculate Average Directional Index (Wilder's method).
+
+    Args:
+        high: High price series
+        low: Low price series
+        close: Close price series
+        period: Number of periods (default: 14)
+
+    Returns:
+        Tuple of (adx, plus_di, minus_di)
+    """
+    # Directional movement
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = pd.Series(0.0, index=high.index)
+    minus_dm = pd.Series(0.0, index=high.index)
+
+    plus_dm[(up_move > down_move) & (up_move > 0)] = up_move
+    minus_dm[(down_move > up_move) & (down_move > 0)] = down_move
+
+    # True range
+    prev_close = close.shift(1)
+    tr1 = high - low
+    tr2 = (high - prev_close).abs()
+    tr3 = (low - prev_close).abs()
+    true_range = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+    # Wilder's smoothing (EMA with alpha = 1/period)
+    atr_val = true_range.ewm(alpha=1 / period, adjust=False).mean()
+    smooth_plus_dm = plus_dm.ewm(alpha=1 / period, adjust=False).mean()
+    smooth_minus_dm = minus_dm.ewm(alpha=1 / period, adjust=False).mean()
+
+    # Directional indicators
+    plus_di = 100 * smooth_plus_dm / atr_val
+    minus_di = 100 * smooth_minus_dm / atr_val
+
+    # DX and ADX
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di)
+    adx_val = dx.ewm(alpha=1 / period, adjust=False).mean()
+
+    return adx_val, plus_di, minus_di
+
+
 # Indicator registry for easy lookup
 INDICATOR_FUNCTIONS = {
     "sma": sma,
@@ -165,6 +233,8 @@ INDICATOR_FUNCTIONS = {
     "volume_sma": volume_sma,
     "obv": obv,
     "atr": atr,
+    "donchian_channel": donchian_channel,
+    "adx": adx,
 }
 
 # Parameter bounds for validation
@@ -184,4 +254,6 @@ INDICATOR_PARAMS = {
     "volume_sma": {"period": {"min": 1, "max": 500, "type": "int"}},
     "obv": {},  # No parameters
     "atr": {"period": {"min": 1, "max": 100, "type": "int"}},
+    "donchian_channel": {"period": {"min": 1, "max": 500, "type": "int"}},
+    "adx": {"period": {"min": 1, "max": 100, "type": "int"}},
 }

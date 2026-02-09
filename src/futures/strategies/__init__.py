@@ -1,0 +1,1 @@
+"""MGC futures strategy implementations."""
